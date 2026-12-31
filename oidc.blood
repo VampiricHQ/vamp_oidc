@@ -1,0 +1,86 @@
+namespace vamp_oidc
+
+/// Trusted deployment settings for a single public client.
+@derive(Eq)
+pub struct Provider {
+    pub issuer: str
+    pub authorize: str
+    pub token: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub rsa_spki_base64: str
+}
+
+@derive(Copy, Eq)
+pub enum LoginError { Configuration, Entropy, Callback, Transport, Rejected, InvalidToken }
+
+@derive(Eq)
+pub struct Identity { pub issuer: str, pub subject: str }
+
+/// Keep the whole transaction server-side, bound to one browser. Only url goes to the browser.
+pub struct Login {
+    pub url: str
+    priv provider: Provider
+    priv state: str
+    priv nonce: str
+    priv verifier: str
+    priv started: u64
+}
+
+priv fn visible(value: str, limit: u64) -> bool {
+    if value.is_empty() || value.len() > limit { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 33 || value.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn endpoint(url: str) -> bool {
+    let rest = url.strip_prefix("https://") ?? return false
+    if !visible(url, 2048) || rest.is_empty() || rest.starts_with("/") { return false }
+    !rest.contains("@") && !rest.contains("#") && !rest.contains("?") && !rest.contains("\\")
+}
+
+priv fn encoded(value: str) -> str {
+    let result = ""
+    std.enc.push_percent(mut result, value, .Form)
+    result
+}
+
+
+priv fn challenge(verifier: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+}
+
+pub fn begin_login(provider: Provider, now: u64) -> Login needs { std.sys.Random } fails { LoginError } {
+    if !endpoint(provider.issuer) || !endpoint(provider.authorize) || !endpoint(provider.token) ||
+        !endpoint(provider.redirect_uri) || !visible(provider.client_id, 512) ||
+        !visible(provider.rsa_spki_base64, 4096) { fail .Configuration }
+    let bytes = std.sys.Random.bytes(96) ?? fail LoginError.Entropy
+    if bytes.len() != 96 { fail .Entropy }
+    let state = std.enc.base64_str(bytes[0..32], .UrlNoPad)
+    let nonce = std.enc.base64_str(bytes[32..64], .UrlNoPad)
+    let verifier = std.enc.base64_str(bytes[64..96], .UrlNoPad)
+    let url = "${provider.authorize}?response_type=code&scope=openid&client_id=${encoded(provider.client_id)}&redirect_uri=${encoded(provider.redirect_uri)}&state=$state&nonce=$nonce&code_challenge_method=S256&code_challenge=${challenge(verifier)}"
+    Login { url, provider: provider.clone(), state, nonce, verifier, started: now }
+}
+
+/// Atomically remove the browser's transaction before calling. Pass one decoded code and state.
+pub fn finish_login(move login: Login, state: str, code: str, now: u64) -> Identity
+    needs { http.Client, Botan } fails { LoginError } {
+    if now < login.started || now - login.started > 300 || state.len() != 43 ||
+        !std.crypto.ct_eq(state, login.state) || !visible(code, 4096) { fail .Callback }
+    let p = login.provider
+    let body = "grant_type=authorization_code&client_id=${encoded(p.client_id)}&redirect_uri=${encoded(p.redirect_uri)}&code=${encoded(code)}&code_verifier=${login.verifier}"
+    let request = http.ClientRequest.post(p.token)
+        .with_timeout(.{ connect_ms: 5000, headers_ms: 10000, idle_ms: 10000, total_ms: 20000 })
+        .with_max_response_bytes(65536)
+        .with_text_body(body)
+        .with_header("Content-Type", "application/x-www-form-urlencoded") ?? fail LoginError.Configuration
+    let response = http.Client.execute(request) ?? fail LoginError.Transport
+    if response.status != 200 { fail .Rejected }
+    let result = response.json<std.json.Value>() ?? fail LoginError.Rejected
+    unique(result)?
+    if result.get_view("error").is_some() { fail .Rejected }
+    verify(p, field(result, "id_token")?, login.nonce, now)?
+}

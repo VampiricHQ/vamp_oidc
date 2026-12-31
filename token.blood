@@ -1,0 +1,55 @@
+namespace vamp_oidc
+
+priv fn unique(obj: std.json.Value) fails { LoginError } {
+    let .Object { keys, values: _ } = obj else { fail .InvalidToken }
+    if keys.len() > 128 { fail .InvalidToken }
+    for i in 0..keys.len() {
+        for j in 0..i { if keys[i] == keys[j] { fail .InvalidToken } }
+    }
+}
+
+priv fn field(obj: std.json.Value, name: str) -> str fails { LoginError } {
+    let value = obj.get(name) ?? fail LoginError.InvalidToken
+    value.as_str() ?? fail LoginError.InvalidToken
+}
+
+priv fn seconds(obj: std.json.Value, name: str) -> u64 fails { LoginError } {
+    let value = obj.get(name) ?? fail LoginError.InvalidToken
+    value.as_u64() ?? fail LoginError.InvalidToken
+}
+
+priv fn decode(part: str) -> Vec<u8> fails { LoginError } {
+    let bytes = std.enc.base64_decode_vec(part, .UrlNoPad) ?? fail LoginError.InvalidToken
+    if part.is_empty() || std.enc.base64_str(bytes, .UrlNoPad) != part { fail .InvalidToken }
+    bytes
+}
+
+priv fn object(part: str) -> std.json.Value fails { LoginError } {
+    let text = std.bytes.to_str(decode(part)?) ?? fail LoginError.InvalidToken
+    let obj = std.json.Value.parse(text) ?? fail LoginError.InvalidToken
+    unique(obj)?
+    obj
+}
+
+priv fn claims(p: Provider, obj: std.json.Value, nonce: str, now: u64) -> Identity fails { LoginError } {
+    let subject = field(obj, "sub")?
+    let issued = seconds(obj, "iat")?
+    if !visible(subject, 255) || field(obj, "iss")? != p.issuer || field(obj, "aud")? != p.client_id ||
+        !std.crypto.ct_eq(field(obj, "nonce")?, nonce) || issued > now || now - issued > 300 ||
+        seconds(obj, "exp")? <= now { fail .InvalidToken }
+    if obj.get_view("azp").is_some() && field(obj, "azp")? != p.client_id { fail .InvalidToken }
+    if obj.get_view("nbf").is_some() && seconds(obj, "nbf")? > now { fail .InvalidToken }
+    Identity { issuer: p.issuer.clone(), subject }
+}
+
+priv fn verify(p: Provider, token: str, nonce: str, now: u64) -> Identity needs { Botan } fails { LoginError } {
+    if token.len() > 16384 { fail .InvalidToken }
+    let first = token.split_once(".") ?? fail LoginError.InvalidToken
+    let second = first.after.split_once(".") ?? fail LoginError.InvalidToken
+    let header = object(first.before)?
+    if field(header, "alg")? != "RS256" || header.get_view("crit").is_some() ||
+        header.get_view("b64").is_some() { fail .InvalidToken }
+    let input = "${first.before}.${second.before}"
+    if !signed_by(p.rsa_spki_base64, input, decode(second.after)?) { fail .InvalidToken }
+    claims(p, object(second.before)?, nonce, now)?
+}

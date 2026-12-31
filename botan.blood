@@ -1,0 +1,32 @@
+namespace vamp_oidc
+
+@repr(transparent)
+pub struct Handle { priv raw: u64 }
+
+pub shareable extern service Botan {
+    priv fn load(mut key: Option<Handle>, der: [u8]) -> i32 = "botan_pubkey_load"
+    priv fn release(key: Handle) -> i32 = "botan_pubkey_destroy"
+    priv fn create(mut op: Option<Handle>, key: Handle, padding: std.ffi.CStr, flags: u32) -> i32 = "botan_pk_op_verify_create"
+    priv fn update(op: Handle, input: [u8]) -> i32 = "botan_pk_op_verify_update"
+    priv fn finish(op: Handle, signature: [u8]) -> i32 = "botan_pk_op_verify_finish"
+    priv fn destroy(op: Handle) -> i32 = "botan_pk_op_verify_destroy"
+}
+
+priv fn signed_by(spki: str, input: str, signature: [u8]) -> bool needs { Botan } {
+    if signature.len < 256 || signature.len > 1024 { return false }
+    let der = std.enc.base64_decode_vec(spki, .Standard) ?? return false
+    if der.len() < 256 || der.len() > 2048 { return false }
+    let loaded: Option<Handle> = .None
+    if Botan.load(mut loaded, der) != 0 { return false }
+    let key = loaded ?? return false
+    let created: Option<Handle> = .None
+    let status = Botan.create(mut created, key, c"PKCS1v15(SHA-256)", 0)
+    let valid = match created {
+        .None => false,
+        .Some(op) => {
+            let ok = status == 0 && Botan.update(op, input) == 0 && Botan.finish(op, signature) == 0
+            Botan.destroy(op) == 0 && ok
+        },
+    }
+    Botan.release(key) == 0 && valid
+}

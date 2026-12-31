@@ -1,0 +1,144 @@
+namespace vamp_oidc
+
+priv fn example() -> Provider {
+    Provider { issuer: "https://id.example", authorize: "https://id.example/auth", token: "https://id.example/token",
+        client_id: "garden&one", redirect_uri: "https://garden.example/cb", rsa_spki_base64: KEY }
+}
+
+priv fn pending() -> Login fails { LoginError } {
+    provide { std.sys.Random.Fixed } { begin_login(example(), 1000)? }
+}
+
+test "PKCE matches RFC 7636 appendix B" {
+    assert challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "authorization binds state nonce and challenge" {
+    let login = pending()?
+    assert login.url == "https://id.example/auth?response_type=code&scope=openid&client_id=garden%26one&redirect_uri=https%3A%2F%2Fgarden.example%2Fcb&state=4iCoOXsdza9ueJ5qobll9AbEXRiACUVP-Iu4qHJMgew&nonce=GzmJalGodJtTy58MdH6i6iyCmr4fRTLhxYQTOskWqzw&code_challenge_method=S256&code_challenge=q13sqV9Jex6xMFCuRCDFjM3oAWrYmPJ17e9zmcq6zKU"
+    assert !login.url.contains(login.verifier)
+}
+
+// Offline OpenSSL fixture. The ephemeral signing key was discarded.
+priv const KEY: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8jOriCFAvnrw2IFjY7PH1EElImwNR+o9Jml7ApepHuWWdXsIpB7xhvyMGwZsi5ahDl3jtosc8x9kxCZNEczhcZDTloYBpXlZgcavsCO3FNGIPwV4FqoqRAdYp9B6xGcW21SejROqfQPbiuxXh1ps/f152msFu7CfsUcqCgeU8bFbwOEoQq2Oc3/ITK/nGhBQseHIc09cbOgSGcPADZ0iysYGiQkLyx2i3a3q7BhnvYIRQC86nm5TLdpEQViVRHYjBOs6gZfd/BsdEfyonaD13GTxaY10cGlrS3sbxPU85BGPZvpsnFuBlbSoPuXvAafED0wsw602MDeABYuWDCciRwIDAQAB"
+priv const TOKEN: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUiLCJzdWIiOiJyZWFkZXItNyIsImF1ZCI6ImdhcmRlbiZvbmUiLCJpYXQiOjEwMDAsImV4cCI6MTIwMCwibm9uY2UiOiJHem1KYWxHb2RKdFR5NThNZEg2aTZpeUNtcjRmUlRMaHhZUVRPc2tXcXp3In0.RBl0LpzENCeJt3FyEJ7L2XaUUXU0fStJSz4FOql3AV5raxX1p-H4aKovD1Da0mu5OjTs2PbfVyijsa7VFDYew3Fz3PUekPRuT0ZA39sqU5yXIFdZUBhxhdf5i8K4swjZTK_X4aWS065SWFKkQX4qqE9SsvkYKAy6Lg0vrCXiZJm88CSzSt5746DX9ODC84HKOntEIPoshOQzzftKTWxFFhXKvFHRk8-V7cfLO0NcWTrtSgc88QG6QS-_DzpoX7jbP3e5qOGtsnH5KJp_cg9LEUc7v7DD4jhykW_YBX2mo5Qafcy74nSQuhOj6nyRucx9EGTpgYRu22Gl7BmLhYJAhw"
+priv const PAYLOAD: str = r#"{"iss":"https://id.example","sub":"reader-7","aud":"garden&one","iat":1000,"exp":1200,"nonce":"GzmJalGodJtTy58MdH6i6iyCmr4fRTLhxYQTOskWqzw"}"#
+
+test "one bounded POST exchanges the code for a verified identity" {
+    provide { Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", 200, "{\"id_token\":\"$TOKEN\",\"access_token\":\"discard\"}")
+        let login = pending()?
+        let state = login.state.clone()
+        let verifier = login.verifier.clone()
+        let identity = finish_login(move login, state, "abc+&=", 1100)?
+        assert identity == Identity { issuer: "https://id.example", subject: "reader-7" }
+        assert http.ClientStubCtrl.request_count() == 1
+        let requests = http.ClientStubCtrl.requests()
+        let req = requests[0]
+        assert req.url == "https://id.example/token" && req.method == .Post
+        assert req.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+        assert req.max_response_bytes == 65536 && req.timeout.total_ms == 20000
+        assert req.body == .Text { data: "grant_type=authorization_code&client_id=garden%26one&redirect_uri=https%3A%2F%2Fgarden.example%2Fcb&code=abc%2B%26%3D&code_verifier=$verifier" }
+    }
+}
+
+test "untrusted endpoint shapes fail before redirect" {
+    for url in ["", "http://id.example", "https:///bad", "https://id.example#x", "https://id.example?x", "https://a@b", "https://a\nb"] {
+        let p = example()
+        p.token = url.clone()
+        provide { std.sys.Random.Fixed } {
+            let result = try begin_login(p, 1000)
+            let .Err(err) = result else { fail std.NotFound {} }
+            assert err == .Configuration
+        }
+    }
+}
+
+test "invalid callbacks never contact the provider" {
+    provide { Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let state = pending()?.state
+        let wrong = state.replace("4iCo", "xxxx")
+        assert (try finish_login(pending()?, wrong, "abc", 1000)) == .Err(.Callback)
+        assert (try finish_login(pending()?, state, "", 1000)) == .Err(.Callback)
+        assert (try finish_login(pending()?, state, "abc", 999)) == .Err(.Callback)
+        assert (try finish_login(pending()?, state, "abc", 1301)) == .Err(.Callback)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn refused(status: u16, body: str, expected: LoginError) needs { Botan } fails { LoginError } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/token", status, body)
+        let state = pending()?.state
+        assert (try finish_login(pending()?, state, "abc", 1000)) == .Err(expected)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "reject provider errors redirects malformed and ambiguous responses" {
+    provide { Botan } {
+        for status in [302u16, 400u16, 429u16, 500u16] {
+            refused(status, "{\"id_token\":\"$TOKEN\"}", .Rejected)?
+        }
+        refused(200, "broken", .Rejected)?
+        refused(200, "{\"error\":\"invalid_grant\",\"id_token\":\"$TOKEN\"}", .Rejected)?
+        refused(200, "{}", .InvalidToken)?
+        refused(200, "{\"id_token\":\"$TOKEN\",\"id_token\":\"$TOKEN\"}", .InvalidToken)?
+    }
+}
+
+test "validate signed token with pinned key and transaction nonce" {
+    provide { Botan } {
+        let nonce = pending()?.nonce
+        let p = example()
+        assert verify(p, TOKEN, nonce, 1199)?.subject == "reader-7"
+        assert (try verify(p, TOKEN, nonce, 1200)) == .Err(.InvalidToken)
+        assert (try verify(p, TOKEN, "wrong", 1000)) == .Err(.InvalidToken)
+        let parts = TOKEN.split(".")
+        let other = std.enc.base64_str(PAYLOAD.replace("reader-7", "reader-8"), .UrlNoPad)
+        for token in ["", "a.b", "a.b.c", "$TOKEN=", "$TOKEN.extra", "${parts[0]}.$other.${parts[2]}", "eyJhbGciOiJub25lIn0.${parts[1]}."] {
+            assert (try verify(p, token, nonce, 1000)) == .Err(.InvalidToken)
+        }
+        p.rsa_spki_base64 = "AAAA"
+        assert (try verify(p, TOKEN, nonce, 1000)) == .Err(.InvalidToken)
+    }
+}
+
+test "issuer audience subject time and optional claims must agree" {
+    let nonce = pending()?.nonce
+    for text in [PAYLOAD.replace("id.example", "other.example"), PAYLOAD.replace("garden&one", "other"),
+        PAYLOAD.replace("reader-7", ""), PAYLOAD.replace("1000", "1001"), PAYLOAD.replace("1000", "699"),
+        PAYLOAD.replace("1200", "null"), PAYLOAD.replace("}", ",\"azp\":\"other\"}"),
+        PAYLOAD.replace("}", ",\"nbf\":1001}"), PAYLOAD.replace("\"garden&one\"", "[\"garden&one\",\"other\"]")] {
+        let obj = std.json.Value.parse(text)?
+        assert (try claims(example(), obj, nonce, 1000)) == .Err(.InvalidToken)
+    }
+    let valid = std.json.Value.parse(PAYLOAD.replace("}", ",\"nbf\":1000,\"azp\":\"garden&one\"}"))?
+    assert claims(example(), valid, nonce, 1000)?.subject == "reader-7"
+}
+
+test "unreadable full length public key fails closed" {
+    provide { Botan } {
+        let p = example()
+        p.rsa_spki_base64 = std.enc.base64_str([0u8; 294], .Standard)
+        assert (try verify(p, TOKEN, pending()?.nonce, 1000)) == .Err(.InvalidToken)
+    }
+}
+
+test "transport failure returns a bounded error" {
+    provide { Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let state = pending()?.state
+        assert (try finish_login(pending()?, state, "abc", 1000)) == .Err(.Transport)
+    }
+}
+
+test "reject duplicate JSON names including escaped equivalents" {
+    let text = r#"{"iss":"a","\u0069ss":"b"}"#
+    assert (try object(std.enc.base64_str(text, .UrlNoPad))) == .Err(.InvalidToken)
+}
+
+test "reject invalid UTF-8 noncanonical encoding and non-object JOSE segments" {
+    for part in ["", "_w", "e30=", "W10", "bnVsbA", "e30."] {
+        assert (try object(part)) == .Err(.InvalidToken)
+    }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "vamp_oidc"
+    version: "0.0.1"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["botan_pubkey_load", "botan_pubkey_destroy", "botan_pk_op_verify_create", "botan_pk_op_verify_update", "botan_pk_op_verify_finish", "botan_pk_op_verify_destroy"]
+        common: Link { libs: ["botan-3"] }
+    }
+}

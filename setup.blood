@@ -1,0 +1,5 @@
+namespace vamp_oidc.setup
+
+pub const SUMMARY: str = ""
+
+// The host supplies Botan and the app configures the identity provider.

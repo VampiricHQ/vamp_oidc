@@ -6,6 +6,8 @@ OpenID Connect sign-in for [Vampiric Web](https://github.com/VampiricHQ/web). A 
 
 ## Install
 
+The CLI skips the [local setup](https://github.com/VampiricHQ/web/blob/main/CONTRIBUTING.md#extension-setup) prompt because [setup.blood](setup.blood) declares no tasks. Configure the issuer, client ID and redirect URI for your app.
+
 Install the Botan 3 development library and use Blood 0.0.24. Review the [package grants and native bindings](package.blood). If `vamp docs oidc` lists v0.0.2, run `vamp add oidc` to install an editable service starter. For a manual install in a generated app, run
 
 ```sh

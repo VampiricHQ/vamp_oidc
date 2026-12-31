@@ -1,44 +1,63 @@
 # vamp_oidc
 
-OpenID Connect sign-in for [Vampiric Web](https://github.com/VampiricHQ/web). A **public client** sends an authorization code with an S256 PKCE verifier and checks a signed ID token with Botan 3. The only identity returned is the exact issuer and subject pair. Your app owns accounts, sessions and authorization.
+OpenID Connect sign-in for [Vampiric Web](https://github.com/VampiricHQ/web). A public client uses the authorization code flow with S256 PKCE. Botan 3 verifies RS256 ID tokens. Choose automatic provider discovery and signing-key rotation or pin a single RSA public key. Your app gets the verified issuer and subject pair and owns accounts, sessions and authorization.
 
-**Experimental, for offline evaluation.** Blood 0.0.24 describes its TLS and cryptography as unaudited pre-alpha. Tests use a stub token endpoint and an independently signed RSA fixture. No live provider has been certified.
+**Experimental, for offline evaluation.** Blood 0.0.24 describes its TLS and cryptography as unaudited pre-alpha. The tests use stub endpoints and independently signed RSA fixtures. No live provider has been certified.
 
 ## Install
 
-Install the Botan 3 development library and use Blood 0.0.24. Review the network capabilities and native bindings in [package.blood](package.blood). Run from a generated app.
+Install the Botan 3 development library and use Blood 0.0.24. Review the [package grants and native bindings](package.blood). If `vamp docs oidc` lists v0.0.2, run `vamp add oidc` to install an editable service starter. For a manual install in a generated app, run
 
 ```sh
-blood pkg add github:VampiricHQ/vamp_oidc@v0.0.1 --caps Clock,Fs,Net,Process,Random,Scheduler --allow-ffi
+blood pkg add github:VampiricHQ/vamp_oidc@v0.0.2 --caps Clock,Fs,Net,Process,Random,Scheduler --allow-ffi
 vamp check
 vamp test
 ```
 
-On a CLI that lists `oidc` in `vamp docs extensions`, `vamp add oidc` also writes an editable service starter.
+Existing v0.0.1 callers can keep using the pinned-key API. Update the dependency and lockfile together. Review any customized starter before switching to the discovery calls below.
 
-## Connect one issuer
+## Discover a provider
 
-Register a public client with token endpoint authentication method `none`, authorization code flow, S256 and an exact HTTPS callback. Use a separate callback for each issuer. Configure trusted HTTPS URLs without query strings, fragments or user information. Never derive endpoints or keys from a request or token. Obtain a trusted RSA signing public key of at least 2048 bits from the operator. Encode its SubjectPublicKeyInfo DER as standard base64 on one line.
+Register a public client with token endpoint authentication method `none`, code flow, S256 and an exact HTTPS callback. Assign a separate callback per issuer. Configure the issuer and client ID on the server. Never take the issuer or trusted origins from a request or token.
 
 ```blood
-priv fn provider(public_key: str) -> vamp_oidc.Provider {
-    vamp_oidc.Provider {
-        issuer: "https://id.example",
-        authorize: "https://id.example/authorize",
-        token: "https://id.example/token",
+priv fn garden_client(now: u64) -> vamp_oidc.Client
+    needs { http.Client } fails { vamp_oidc.LoginError } {
+    vamp_oidc.discover(.{
+        issuer: "https://id.example/tenant",
         client_id: "garden",
-        redirect_uri: "https://garden.example/login/callback",
-        rsa_spki_base64: public_key.clone()
-    }
+        redirect_uri: "https://garden.example/login/callback"
+    }, now)?
 }
 ```
 
-1. With live `std.sys.Random`, call `vamp_oidc.begin_login(provider(public_key), now)?`. Both calls take trusted Unix seconds. Store the returned Login in a server-side store bound to the initiating browser via a random Secure, HttpOnly, SameSite=Lax cookie. Redirect to `login.url`. Never log the transaction, callback query, request body or tokens.
-2. On the registered callback, atomically take and delete the transaction for this browser, even on failure. Reject missing transactions, provider errors, duplicate parameters and any returned issuer that differs from the configured issuer. Pass exactly one decoded state and code to `vamp_oidc.finish_login(move login, state, code, now)?` with `http.Client` and `vamp_oidc.Botan` provided. Require HTTPS certificate verification and no redirects. Start over on failure. Never retry a code.
-3. Resolve `identity.issuer` and `identity.subject` together against an authorized local account. Check account status and rotate the session ID before signing in. Return a generic failure on denial. No routes or accounts are created by the package.
+This loads `https://id.example/tenant/.well-known/openid-configuration`. The issuer must match exactly, including any trailing slash. Metadata must advertise code flow and RS256. If advertised, PKCE, grant and scope lists must support S256, authorization_code and openid respectively.
 
-Transactions expire after five minutes. Tokens must carry RS256, a single string audience, a matching nonce, a visible ASCII subject up to 255 bytes, integer iat within the last five minutes and a future integer exp. Optional azp and nbf are enforced. Keep clocks synchronized. Only the configured key is trusted. Rotate it manually and discard pending logins at rotation. No discovery, JWKS fetching, client secrets, UserInfo, refresh, logout or access-token consumption.
+Authorization, token and JWKS URLs must share the issuer’s exact HTTPS origin by default. For a provider that hosts keys elsewhere, add `trusted_origins: ["https://keys.example"]` to the configuration. Each additional origin is trusted for all three endpoints. Use exact origins including any port, without paths or trailing slashes. URLs with user information, query strings or fragments are unsupported.
+
+## Handle a sign-in
+
+Keep one server-side Client per registration and serialize access to its mutable caches. Pass trusted Unix seconds on every call. Provide `http.Client` with certificate verification and no redirects or retries. Use `http.Client.Stub` for testing.
+
+1. Call `vamp_oidc.begin_discovered(mut client, now)?` with `std.sys.Random`. Store the Login server-side for the initiating browser using a random Secure, HttpOnly, SameSite=Lax cookie. Redirect to `login.url`. Keep the transaction, callback query, tokens and request bodies out of logs.
+2. Atomically take and delete that browser’s transaction on callback, including failures. Reject missing transactions, provider errors, duplicate parameters and any conflicting returned issuer. Pass one decoded state and one decoded code to `vamp_oidc.finish_discovered(mut client, move login, state, code, now)?` with `vamp_oidc.Botan` provided. Start over on failure. Never retry a code.
+3. Resolve `identity.issuer` and `identity.subject` together against an authorized local account. Check account status and rotate the session ID before signing in. Return a generic failure on denial. The package creates no routes or accounts.
+
+Transactions last five minutes. Tokens need a single string audience, matching nonce, visible ASCII subject up to 255 bytes, integer iat within the last five minutes and a future integer exp. Optional azp and nbf are enforced. Keep clocks synchronized.
+
+## How rotation works
+
+- Discovery loads metadata immediately. The first callback fetches the JSON Web Key Set from the validated `jwks_uri`. Refresh happens on use, with no background worker. The client checks the token’s `kid` against unique, visible ASCII key IDs up to 256 bytes. It uses only public RS256-compatible RSA signing keys with 2048–8192 bit moduli and odd public exponents from 3 through 4294967295.
+- Metadata and keys have separate five-minute cache limits. Shorter max-age values, Age, no-cache and no-store constrain reuse. An expired entry cannot authenticate a login during an outage. A changed JWKS URI invalidates the old set. A changed authorization or token endpoint invalidates a pending login before the code is sent.
+- An unfamiliar key ID or signature mismatch against fresh keys triggers one extra JWKS fetch, including when a provider reuses a key ID. Forced refreshes are limited to one per client per 30 seconds. The code exchange runs once. A new set replaces the entire previous set. Keep both keys published during a planned rollover. A removed key may remain usable until the next refresh. Recreate clients and discard pending logins for immediate revocation.
+- Metadata is limited to 64 KiB and key sets to 256 KiB and 64 entries. Tokens cannot supply a key or key URL. Client secrets, UserInfo, refresh tokens, logout and access-token consumption are outside this release.
+
+## Pin a key instead
+
+Obtain the RSA signing key from the operator and encode its SubjectPublicKeyInfo DER as standard base64 on one line. Configure `vamp_oidc.Provider` with `issuer`, `authorize`, `token`, `client_id`, `redirect_uri` and `rsa_spki_base64`. Pair `vamp_oidc.begin_login(provider, now)?` with `vamp_oidc.finish_login(move login, state, code, now)?`. This path uses only the pinned key and makes no discovery or key requests. Rotate it manually and discard pending logins at rotation.
 
 ## Verify offline
 
-Run `blood pkg lock`, `blood check`, `blood lint`, `blood test` and `blood test --engine native oidc_tests.blood`. [The tests](oidc_tests.blood) include the [RFC 7636 Appendix B](https://www.rfc-editor.org/rfc/rfc7636#appendix-B) challenge, a fixed random source and an OpenSSL-signed fixture. See [OpenID Connect Core, code flow](https://openid.net/specs/openid-connect-core-1_0.html#CodeFlowAuth) for the protocol.
+Run `blood check --frozen`, `blood lint`, `blood test` and `blood test --engine native`. The [discovery tests](discovery_tests.blood) exercise issuer and endpoint validation. The [rotation tests](rotation_tests.blood) run complete code exchanges with two OpenSSL-signed fixtures, overlapping keys, reused IDs, cache expiry and failed refreshes. The [pinned-key tests](oidc_tests.blood) include the [RFC 7636 Appendix B](https://www.rfc-editor.org/rfc/rfc7636#appendix-B) PKCE example.
+
+See [OpenID Connect Discovery](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig), [OpenID Connect Core signing-key rotation](https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys) and [JSON Web Key](https://www.rfc-editor.org/rfc/rfc7517).

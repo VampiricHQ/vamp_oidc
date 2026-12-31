@@ -1,0 +1,116 @@
+namespace vamp_oidc
+
+/// Server configuration only. Additional origins are exact HTTPS origins without paths.
+@derive(Eq)
+pub struct Discovery {
+    pub issuer: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub trusted_origins: Vec<str> = []
+}
+
+/// Keep one client per registration on the server. Serialize access to its caches.
+pub struct Client {
+    priv config: Discovery
+    priv metadata: Option<Metadata> = .None
+    priv keys: Option<KeySet> = .None
+    priv last_refresh: Option<u64> = .None
+}
+
+priv struct Metadata {
+    provider: Provider
+    jwks_uri: str
+    freshness: Freshness
+}
+
+priv fn origin(url: str) -> str {
+    let rest = url.strip_prefix("https://") ?? return ""
+    let parts = rest.split_once("/") ?? return url.clone()
+    "https://${parts.before}"
+}
+
+priv fn trusted(config: Discovery, url: str) -> bool {
+    if !endpoint(url) { return false }
+    let authority = origin(url)
+    authority == origin(config.issuer) || config.trusted_origins.contains(authority)
+}
+
+priv fn supports(doc: std.json.Value, name: str, value: str) -> bool {
+    let items = doc.get(name) ?? return false
+    if !items.is_array() || items.len() > 128 { return false }
+    let found = false
+    for i in 0..items.len() {
+        let item = items.at(i) ?? return false
+        let text = item.as_str() ?? return false
+        if text == value { found = true }
+    }
+    found
+}
+
+priv fn read_metadata(config: Discovery, doc: std.json.Value, freshness: Freshness) -> Metadata fails { LoginError } {
+    unique(doc)?
+    if field(doc, "issuer")? != config.issuer || !supports(doc, "response_types_supported", "code") ||
+        !supports(doc, "id_token_signing_alg_values_supported", "RS256") ||
+        (doc.get_view("code_challenge_methods_supported").is_some() && !supports(doc, "code_challenge_methods_supported", "S256")) ||
+        (doc.get_view("grant_types_supported").is_some() && !supports(doc, "grant_types_supported", "authorization_code")) ||
+        (doc.get_view("scopes_supported").is_some() && !supports(doc, "scopes_supported", "openid")) {
+        fail .Configuration
+    }
+    let authorize = field(doc, "authorization_endpoint")?
+    let token = field(doc, "token_endpoint")?
+    let jwks_uri = field(doc, "jwks_uri")?
+    if !trusted(config, authorize) || !trusted(config, token) || !trusted(config, jwks_uri) { fail .Configuration }
+    let provider = Provider { issuer: config.issuer.clone(), authorize, token,
+        client_id: config.client_id.clone(), redirect_uri: config.redirect_uri.clone(), rsa_spki_base64: "" }
+    Metadata { provider, jwks_uri, freshness }
+}
+
+priv fn metadata(mut client: Client, now: u64) -> Metadata needs { http.Client } fails { LoginError } {
+    if client.metadata is .Some(old) {
+        if fresh(old.freshness, now) { return old.clone() }
+    }
+    let issuer = client.config.issuer
+    let base = issuer.strip_suffix("/") ?? issuer.clone()
+    let response = fetch("$base/.well-known/openid-configuration", false)?
+    let doc = response.json<std.json.Value>() ?? fail LoginError.Configuration
+    let data = read_metadata(client.config, doc, freshness(response.headers, now)) ?? fail LoginError.Configuration
+    if client.keys is .Some(keys) {
+        if keys.uri != data.jwks_uri {
+            client.keys = .None
+            client.last_refresh = .None
+        }
+    }
+    client.metadata = if data.freshness.ttl == 0 { .None } else { .Some(data.clone()) }
+    data
+}
+
+/// Fetch and validate provider metadata. Signing keys are loaded on the first callback.
+pub fn discover(config: Discovery, now: u64) -> Client needs { http.Client } fails { LoginError } {
+    if !endpoint(config.issuer) || !endpoint(config.redirect_uri) || !visible(config.client_id, 512) ||
+        config.trusted_origins.len() > 16 { fail .Configuration }
+    for item in config.trusted_origins {
+        if !endpoint(item) || origin(item) != item { fail .Configuration }
+    }
+    let client = Client { config: config.clone() }
+    let _ = metadata(mut client, now)?
+    client
+}
+
+pub fn begin_discovered(mut client: Client, now: u64) -> Login
+    needs { http.Client, std.sys.Random } fails { LoginError } {
+    let data = metadata(mut client, now)?
+    start(data.provider, .Some(client.config.clone()), now)?
+}
+
+/// Consume the transaction once. Refreshes never repeat the code exchange.
+pub fn finish_discovered(mut client: Client, move login: Login, state: str, code: str, now: u64) -> Identity
+    needs { http.Client, Botan } fails { LoginError } {
+    check_callback(login, state, code, now)?
+    let config = login.discovery ?? fail LoginError.Callback
+    if config != client.config { fail .Callback }
+    let data = metadata(mut client, now)?
+    if data.provider != login.provider { fail .Callback }
+    let jwt = parse_token(exchange(login, code)?)?
+    verify_discovered(mut client, data.jwks_uri, jwt, now)?
+    claims(data.provider, object(jwt.payload)?, login.nonce, now)?
+}

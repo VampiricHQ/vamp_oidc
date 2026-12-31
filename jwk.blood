@@ -1,0 +1,42 @@
+namespace vamp_oidc
+
+// Encode the bounded DER fields of an RSA SubjectPublicKeyInfo (RFC 3279 §2.3.1).
+// A leading zero keeps INTEGERs positive or specifies zero unused bits for a BIT STRING.
+priv fn der_field(tag: u8, body: Vec<u8>, prefix_zero: bool = false) -> Vec<u8> {
+    let length = body.len() + (if prefix_zero { 1u64 } else { 0u64 })
+    let result: Vec<u8> = [tag]
+    if length < 128 {
+        result.push(length.to_u8())
+    } else if length < 256 {
+        result.push(0x81)
+        result.push(length.to_u8())
+    } else {
+        result.push(0x82)
+        result.push_u16_be(length.to_u16())
+    }
+    if prefix_zero { result.push(0) }
+    result.append_copy(body)
+    result
+}
+
+// RFC 7518 §6.3.1 uses minimal unsigned big-endian integers. Bound the input
+// before decoding, including a four-byte maximum for the public exponent.
+priv fn jwk_spki(key: std.json.Value) -> str fails { LoginError } {
+    let modulus = field(key, "n")?
+    let exponent = field(key, "e")?
+    if modulus.len() > std.enc.base64_encoded_len(1024, .UrlNoPad) ||
+        exponent.len() > std.enc.base64_encoded_len(4, .UrlNoPad) { fail .InvalidToken }
+    let n = decode(modulus)?
+    let e = decode(exponent)?
+    // At exactly 256 bytes the top bit must be set to reach 2048 bits.
+    if n.len() < 256 || n[0] == 0 || (n.len() == 256 && n[0] < 128) ||
+        n[n.len() - 1] % 2 == 0 { fail .InvalidToken }
+    if e[0] == 0 || (e.len() == 1 && e[0] < 3) || e[e.len() - 1] % 2 == 0 { fail .InvalidToken }
+
+    let integers = der_field(0x02, n, n[0] >= 128)
+    integers.append_copy(der_field(0x02, e, e[0] >= 128))
+    // rsaEncryption OID (1.2.840.113549.1.1.1) with NULL parameters.
+    let spki: Vec<u8> = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]
+    spki.append_copy(der_field(0x03, der_field(0x30, integers), true))
+    std.enc.base64_str(der_field(0x30, spki), .Standard)
+}

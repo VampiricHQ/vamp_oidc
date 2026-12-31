@@ -1,0 +1,81 @@
+namespace vamp_oidc
+
+priv struct SigningKey {
+    kid: str
+    spki: str
+}
+
+priv struct KeySet {
+    uri: str
+    freshness: Freshness
+    keys: Vec<SigningKey>
+}
+
+priv fn usable(key: std.json.Value) -> bool fails { LoginError } {
+    if field(key, "kty")? != "RSA" { return false }
+    if key.get_view("use").is_some() && field(key, "use")? != "sig" { return false }
+    if key.get_view("alg").is_some() && field(key, "alg")? != "RS256" { return false }
+    if key.get_view("key_ops").is_some() {
+        let ops = key.get("key_ops") ?? fail LoginError.InvalidToken
+        if !supports(key, "key_ops", "verify") || ops.len() != 1 { return false }
+    }
+    for name in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
+        if key.get_view(name).is_some() { fail .InvalidToken }
+    }
+    true
+}
+
+priv fn signing_keys(doc: std.json.Value) -> Vec<SigningKey> fails { LoginError } {
+    unique(doc)?
+    let items = doc.get("keys") ?? fail LoginError.InvalidToken
+    if !items.is_array() || items.len() == 0 || items.len() > 64 { fail .InvalidToken }
+    let seen: Vec<str> = []
+    let keys: Vec<SigningKey> = []
+    for i in 0..items.len() {
+        let item = items.at(i) ?? fail LoginError.InvalidToken
+        unique(item)?
+        if !item.get_view("kid").is_some() { continue }
+        let kid = field(item, "kid")?
+        if !visible(kid, 256) || seen.contains(kid) { fail .InvalidToken }
+        seen.push(kid.clone())
+        if usable(item)? { keys.push(SigningKey { kid, spki: jwk_spki(item)? }) }
+    }
+    if keys.len() == 0 { fail .InvalidToken }
+    keys
+}
+
+priv fn matches(keys: KeySet, kid: str, jwt: SignedToken) -> bool needs { Botan } {
+    for key in keys.keys {
+        if key.kid == kid { return signed_by(key.spki, jwt.input, jwt.signature) }
+    }
+    false
+}
+
+priv fn verify_discovered(mut client: Client, uri: str, jwt: SignedToken, now: u64)
+    needs { http.Client, Botan } fails { LoginError } {
+    let kid = field(jwt.header, "kid")?
+    if !visible(kid, 256) || jwt.header.get_view("jku").is_some() ||
+        jwt.header.get_view("x5u").is_some() || jwt.header.get_view("jwk").is_some() { fail .InvalidToken }
+
+    // Refresh once on an unknown kid or a replacement under the same kid.
+    // A stream of bad signatures cannot force a GET on every request.
+    if client.keys is .Some(old) {
+        if old.uri == uri && fresh(old.freshness, now) {
+            if matches(old, kid, jwt) { return }
+            if client.last_refresh is .Some(last) {
+                if now >= last && now - last < 30 { fail .InvalidToken }
+            }
+            client.last_refresh = .Some(now)
+        }
+    }
+
+    let response = fetch(uri, true)?
+    // A replacement may withdraw every RSA signing key. Do not retain the old
+    // set if the new document has no usable keys or cannot be decoded.
+    client.keys = .None
+    let doc = response.json<std.json.Value>() ?? fail LoginError.InvalidToken
+    let keys = KeySet { uri: uri.clone(), freshness: freshness(response.headers, now), keys: signing_keys(doc)? }
+    let valid = matches(keys, kid, jwt)
+    client.keys = if keys.freshness.ttl == 0 { .None } else { .Some(keys) }
+    if !valid { fail .InvalidToken }
+}

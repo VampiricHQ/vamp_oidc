@@ -1,0 +1,58 @@
+namespace vamp_oidc
+
+@derive(Copy)
+priv struct Freshness {
+    fetched: u64
+    ttl: u64
+}
+
+priv fn fresh(cache: Freshness, now: u64) -> bool {
+    now >= cache.fetched && now - cache.fetched < cache.ttl
+}
+
+// Use a short local maximum. Never extend a shorter provider lifetime.
+priv fn lifetime(headers: http.ClientHeaders) -> u64 {
+    let ttl = 300u64
+    let specified = false
+    for line in headers.get_all("cache-control") {
+        for directive in line.split(",") {
+            let item = std.text.ascii_lower_str(directive.trim())
+            let name = item.split("=")[0].trim()
+            if name == "no-store" || name == "no-cache" { return 0 }
+            if name == "max-age" {
+                if specified { return 0 }
+                specified = true
+                let pair = item.split_once("=") ?? return 0
+                let value = pair.after.trim()
+                let age = std.num.parse_u64(value) ?? return 0
+                ttl = age
+            }
+        }
+    }
+    if !specified && headers.get("expires").is_some() { return 0 }
+    let ages = headers.get_all("age")
+    if ages.len() > 1 { return 0 }
+    if ages.len() == 1 {
+        let elapsed = std.num.parse_u64(ages[0].trim()) ?? return 0
+        if elapsed >= ttl { return 0 }
+        ttl = ttl - elapsed
+    }
+    if ttl > 300 { 300 } else { ttl }
+}
+
+priv fn freshness(headers: http.ClientHeaders, now: u64) -> Freshness {
+    Freshness { fetched: now, ttl: lifetime(headers) }
+}
+
+priv fn fetch(url: str, keys: bool) -> http.ClientResponse needs { http.Client } fails { LoginError } {
+    let request = http.ClientRequest.get(url)
+        .with_timeout(.{ connect_ms: 5000, headers_ms: 10000, idle_ms: 10000, total_ms: 20000 })
+        .with_max_response_bytes(if keys { 262144 } else { 65536 })
+    let response = http.Client.execute(request) ?? fail LoginError.Transport
+    if response.status != 200 { fail .Rejected }
+    if response.headers.get("content-type") is .Some(content) {
+        let mime = std.text.ascii_lower_str(content.split(";")[0].trim())
+        if mime != "application/json" && !(keys && mime == "application/jwk-set+json") { fail .Rejected }
+    }
+    response
+}

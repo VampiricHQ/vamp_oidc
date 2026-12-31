@@ -1,0 +1,141 @@
+namespace vamp_oidc
+
+// Second independent OpenSSL test key. No private key is retained.
+priv const NEXT_N: str = "oKMzlXu8wQ97iOgKtriRFIh9GDPXEjA0iIGzMgkwVWJaNO8SGlJfqONjGjDA7jVKwaTDiXuS5VrdOh6M3e628ek7ypGkerN7k0AXox_4zKE3-jdEz_ut6EnPamXY-va9IvHxah0_vHs5rO9XJ3gCScvnz4wdx2dKR-oJROMtz8GocIxB2ApfO4KFlFbFMWr9azmwI_BOBLqGh5w7JdTkN9-EpIrFCAZX-M7I7uomIT8MnN5oqXgkivhR4JnEYJ3feIjQ8r4hr0oXq2vQ6vsXiyTbUoQMwmcUexbRG6UOA6jQL_ALMbBllX99KOt17M8GJrEt5kaOvDKXngn-9_kaNQ"
+priv const NEXT_TOKEN: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6Im5leHQifQ.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUiLCJzdWIiOiJyZWFkZXItNyIsImF1ZCI6ImdhcmRlbiZvbmUiLCJpYXQiOjEwMDAsImV4cCI6MTIwMCwibm9uY2UiOiJHem1KYWxHb2RKdFR5NThNZEg2aTZpeUNtcjRmUlRMaHhZUVRPc2tXcXp3In0.izXuvnkUpKlTGTyMM3stwc7xGYe0C-dBPHKXP6d7tDIM0-SUAV1fgMhekXcS1D8Aqx7jvsukt1urf3iMgGuJXkh54-5Nn7M0S6RLDrZvfK_m2KaRv-nwAPaXeSh5cFDWhk6jjLaPDYUm7dl0L_8esv2Ru_7wX7OEd3kALKMFmThTVZjMh8OGyqr4hUW9ZN-7RBZbGHPdqR8qFt17LI1CoVoD1sO2fTF1Ud0a9wJaKpm3bn_P8IwdlCXzjl_wdOH-ZEoVKjiFxpARnNwJZLL9qk4E9vITW6RULWbQhwGBs2A0NBBW7ePrxKIHKq7_eANitJoNEMT_qXTwfyGnGeGqaA"
+priv const FIXTURE_TOKEN: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2lkLmV4YW1wbGUiLCJzdWIiOiJyZWFkZXItNyIsImF1ZCI6ImdhcmRlbiZvbmUiLCJpYXQiOjEwMDAsImV4cCI6MTIwMCwibm9uY2UiOiJHem1KYWxHb2RKdFR5NThNZEg2aTZpeUNtcjRmUlRMaHhZUVRPc2tXcXp3In0.ZXMAkooFf_4FSX4y2G-b8Hm7aYLRUDhW5z5hEK9MseSshlKPSdSVIIyg99XxGQLQL6l1knHQp4wq-YmY3U6nwLEUplMlFGokPXukZpbjZxUWKXgztBomCfZJyz4cTEkG9s5k-0nwpnBM-z76Rem_OnjYFmehMOM7sq71-dEmWoKyaXPVt6BFX8FER_9bTu4D7YnCIPnQuj4qf7B8nU2dHIVuUyoMcMsx_UyJd0QQ9ta63R1iFwBEcSDQDr_LRdTNYzppI_SF_mnEUvI3PxCYgxq_QOlDWzk2Q2pyMV2V4epNI-uaPdzF-S5PEalseuWgZ9s1df4t5zl2iLDlcqYPxw"
+
+priv fn rotate_to(token: str, set: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    post_token(token)
+    http.ClientStubCtrl.on_get("/keys", 200, set)
+}
+
+priv fn warm() -> Client needs { http.ClientStubCtrl, http.Client, std.sys.Random, Botan } fails { LoginError } {
+    http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT)
+    http.ClientStubCtrl.on_get("/keys", 200, jwks())
+    post_token(TOKEN)
+    let client = discover(registration(), 1000)?
+    assert round_trip(mut client, 1000)?.subject == "reader-7"
+    assert http.ClientStubCtrl.request_count() == 3
+    client
+}
+
+test "unknown kid refreshes once and accepts overlapping old and new signing keys" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let client = warm()?
+        let before = fixture_key("fixture", JWK_N)
+        let after = fixture_key("next", NEXT_N)
+        rotate_to(NEXT_TOKEN, "{\"keys\":[$before,$after]}")
+        assert round_trip(mut client, 1001)?.subject == "reader-7"
+        assert http.ClientStubCtrl.request_count() == 5
+        http.ClientStubCtrl.clear_routes()
+        post_token(TOKEN)
+        assert round_trip(mut client, 1002)?.subject == "reader-7"
+        assert http.ClientStubCtrl.request_count() == 6
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[3].method == .Post && requests[4].method == .Get && requests[5].method == .Post
+    }
+}
+
+test "reused kid replaces previous key and the retired key stops working" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let client = warm()?
+        rotate_to(FIXTURE_TOKEN, jwks().replace(JWK_N, NEXT_N))
+        assert round_trip(mut client, 1001)?.subject == "reader-7"
+        assert http.ClientStubCtrl.request_count() == 5
+        rotate_to(TOKEN, jwks().replace(JWK_N, NEXT_N))
+        assert (try round_trip(mut client, 1002)) == .Err(.InvalidToken)
+        assert http.ClientStubCtrl.request_count() == 6
+        assert (try round_trip(mut client, 1031)) == .Err(.InvalidToken)
+        assert http.ClientStubCtrl.request_count() == 8
+    }
+}
+
+test "unknown kid cannot cause repeated GETs inside the cooldown" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let client = warm()?
+        rotate_to(NEXT_TOKEN, jwks())
+        assert (try round_trip(mut client, 1001)) == .Err(.InvalidToken)
+        assert (try round_trip(mut client, 1030)) == .Err(.InvalidToken)
+        assert http.ClientStubCtrl.request_count() == 6
+        rotate_to(NEXT_TOKEN, "{\"keys\":[${fixture_key("next", NEXT_N)}]}")
+        assert round_trip(mut client, 1031)?.subject == "reader-7"
+        rotate_to(TOKEN, jwks())
+        assert (try round_trip(mut client, 1032)) == .Err(.InvalidToken)
+        assert http.ClientStubCtrl.request_count() == 9
+    }
+}
+
+test "an unsuccessful refresh never admits an unverified token or repeats a code" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let client = warm()?
+        http.ClientStubCtrl.clear_routes()
+        post_token(NEXT_TOKEN)
+        http.ClientStubCtrl.on_get("/keys", 503, "{}")
+        assert (try round_trip(mut client, 1001)) == .Err(.Rejected)
+        assert (try round_trip(mut client, 1002)) == .Err(.InvalidToken)
+        assert http.ClientStubCtrl.request_count() == 6
+        rotate_to(NEXT_TOKEN, "{\"keys\":[]}")
+        assert (try round_trip(mut client, 1031)) == .Err(.InvalidToken)
+        assert http.ClientStubCtrl.request_count() == 8
+    }
+}
+
+test "expired JWKS never fall back to stale keys on failure" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT)
+        get_json("/keys", jwks(), "max-age=2")?
+        post_token(TOKEN)
+        let client = discover(registration(), 1000)?
+        assert round_trip(mut client, 1000)?.subject == "reader-7"
+        http.ClientStubCtrl.clear_routes()
+        post_token(TOKEN)
+        assert (try round_trip(mut client, 1002)) == .Err(.Transport)
+        rotate_to(TOKEN, "{\"keys\":[${fixture_key("next", NEXT_N)}]}")
+        assert (try round_trip(mut client, 1003)) == .Err(.InvalidToken)
+        assert http.ClientStubCtrl.request_count() == 7
+    }
+}
+
+test "rotation of the discovered JWKS URI invalidates an otherwise fresh old set" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        get_json(DISCOVERY_PATH, DOCUMENT, "max-age=2")?
+        http.ClientStubCtrl.on_get("/keys", 200, jwks())
+        post_token(TOKEN)
+        let client = discover(registration(), 1000)?
+        assert round_trip(mut client, 1000)?.subject == "reader-7"
+        let login = begin_discovered(mut client, 1001)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT.replace("/keys", "/rotated"))
+        http.ClientStubCtrl.on_get("/rotated", 200, jwks().replace(JWK_N, NEXT_N))
+        post_token(FIXTURE_TOKEN)
+        assert finish_discovered(mut client, move login, STATE, "code", 1002)?.subject == "reader-7"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 6 && calls[5].url == "https://id.example/rotated"
+    }
+}
+
+test "no-store sets are used only for the current login" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT)
+        get_json("/keys", jwks(), "public, NO-STORE, max-age=90")?
+        post_token(TOKEN)
+        let client = discover(registration(), 1000)?
+        assert round_trip(mut client, 1000)?.subject == "reader-7"
+        assert round_trip(mut client, 1001)?.subject == "reader-7"
+        assert http.ClientStubCtrl.request_count() == 5
+        assert client.keys is .None
+    }
+}
+
+test "an authoritative empty replacement set evicts all previously cached keys" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let client = warm()?
+        rotate_to(NEXT_TOKEN, "{\"keys\":[]}")
+        assert (try round_trip(mut client, 1001)) == .Err(.InvalidToken)
+        rotate_to(TOKEN, "{\"keys\":[{\"kid\":\"other\",\"kty\":\"EC\"}]}")
+        assert (try round_trip(mut client, 1002)) == .Err(.InvalidToken)
+        assert http.ClientStubCtrl.request_count() == 7
+    }
+}

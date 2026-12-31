@@ -25,6 +25,7 @@ pub struct Login {
     priv nonce: str
     priv verifier: str
     priv started: u64
+    priv discovery: Option<Discovery> = .None
 }
 
 priv fn visible(value: str, limit: u64) -> bool {
@@ -36,9 +37,12 @@ priv fn visible(value: str, limit: u64) -> bool {
 }
 
 priv fn endpoint(url: str) -> bool {
-    let rest = url.strip_prefix("https://") ?? return false
-    if !visible(url, 2048) || rest.is_empty() || rest.starts_with("/") { return false }
-    !rest.contains("@") && !rest.contains("#") && !rest.contains("?") && !rest.contains("\\")
+    if !visible(url, 2048) || !url.starts_with("https://") || url.contains("@") ||
+        url.contains("?") || url.contains("#") || url.contains("\\") { return false }
+    let parsed = std.url.parse_view(url) ?? return false
+    if url.contains("%") { let _ = std.enc.percent_decode_bytes(url) ?? return false }
+    if parsed.host.is_empty() || parsed.host.contains("%") || parsed.port == .Some(0) { return false }
+    !origin(url).ends_with(":")
 }
 
 priv fn encoded(value: str) -> str {
@@ -46,7 +50,6 @@ priv fn encoded(value: str) -> str {
     std.enc.push_percent(mut result, value, .Form)
     result
 }
-
 
 priv fn challenge(verifier: str) -> str {
     std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
@@ -56,20 +59,34 @@ pub fn begin_login(provider: Provider, now: u64) -> Login needs { std.sys.Random
     if !endpoint(provider.issuer) || !endpoint(provider.authorize) || !endpoint(provider.token) ||
         !endpoint(provider.redirect_uri) || !visible(provider.client_id, 512) ||
         !visible(provider.rsa_spki_base64, 4096) { fail .Configuration }
+    start(provider, .None, now)?
+}
+
+priv fn start(provider: Provider, move discovery: Option<Discovery>, now: u64) -> Login
+    needs { std.sys.Random } fails { LoginError } {
     let bytes = std.sys.Random.bytes(96) ?? fail LoginError.Entropy
     if bytes.len() != 96 { fail .Entropy }
     let state = std.enc.base64_str(bytes[0..32], .UrlNoPad)
     let nonce = std.enc.base64_str(bytes[32..64], .UrlNoPad)
     let verifier = std.enc.base64_str(bytes[64..96], .UrlNoPad)
     let url = "${provider.authorize}?response_type=code&scope=openid&client_id=${encoded(provider.client_id)}&redirect_uri=${encoded(provider.redirect_uri)}&state=$state&nonce=$nonce&code_challenge_method=S256&code_challenge=${challenge(verifier)}"
-    Login { url, provider: provider.clone(), state, nonce, verifier, started: now }
+    Login { url, provider: provider.clone(), state, nonce, verifier, started: now, discovery }
 }
 
 /// Atomically remove the browser's transaction before calling. Pass one decoded code and state.
 pub fn finish_login(move login: Login, state: str, code: str, now: u64) -> Identity
     needs { http.Client, Botan } fails { LoginError } {
+    if login.discovery.is_some() { fail .Callback }
+    check_callback(login, state, code, now)?
+    verify(login.provider, exchange(login, code)?, login.nonce, now)?
+}
+
+priv fn check_callback(login: Login, state: str, code: str, now: u64) fails { LoginError } {
     if now < login.started || now - login.started > 300 || state.len() != 43 ||
         !std.crypto.ct_eq(state, login.state) || !visible(code, 4096) { fail .Callback }
+}
+
+priv fn exchange(login: Login, code: str) -> str needs { http.Client } fails { LoginError } {
     let p = login.provider
     let body = "grant_type=authorization_code&client_id=${encoded(p.client_id)}&redirect_uri=${encoded(p.redirect_uri)}&code=${encoded(code)}&code_verifier=${login.verifier}"
     let request = http.ClientRequest.post(p.token)
@@ -82,5 +99,5 @@ pub fn finish_login(move login: Login, state: str, code: str, now: u64) -> Ident
     let result = response.json<std.json.Value>() ?? fail LoginError.Rejected
     unique(result)?
     if result.get_view("error").is_some() { fail .Rejected }
-    verify(p, field(result, "id_token")?, login.nonce, now)?
+    field(result, "id_token")?
 }

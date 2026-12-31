@@ -42,14 +42,28 @@ priv fn claims(p: Provider, obj: std.json.Value, nonce: str, now: u64) -> Identi
     Identity { issuer: p.issuer.clone(), subject }
 }
 
-priv fn verify(p: Provider, token: str, nonce: str, now: u64) -> Identity needs { Botan } fails { LoginError } {
+priv struct SignedToken {
+    header: std.json.Value
+    input: str
+    payload: str
+    signature: Vec<u8>
+}
+
+priv fn parse_token(token: str) -> SignedToken fails { LoginError } {
     if token.len() > 16384 { fail .InvalidToken }
     let first = token.split_once(".") ?? fail LoginError.InvalidToken
     let second = first.after.split_once(".") ?? fail LoginError.InvalidToken
     let header = object(first.before)?
     if field(header, "alg")? != "RS256" || header.get_view("crit").is_some() ||
         header.get_view("b64").is_some() { fail .InvalidToken }
+    let signature = decode(second.after)?
+    if signature.len() < 256 || signature.len() > 1024 { fail .InvalidToken }
     let input = "${first.before}.${second.before}"
-    if !signed_by(p.rsa_spki_base64, input, decode(second.after)?) { fail .InvalidToken }
-    claims(p, object(second.before)?, nonce, now)?
+    SignedToken { header, input, payload: second.before.clone(), signature }
+}
+
+priv fn verify(p: Provider, token: str, nonce: str, now: u64) -> Identity needs { Botan } fails { LoginError } {
+    let jwt = parse_token(token)?
+    if !signed_by(p.rsa_spki_base64, jwt.input, jwt.signature) { fail .InvalidToken }
+    claims(p, object(jwt.payload)?, nonce, now)?
 }

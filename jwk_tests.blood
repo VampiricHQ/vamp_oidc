@@ -1,0 +1,69 @@
+namespace vamp_oidc
+
+// Public modulus from the OpenSSL fixture in oidc_tests.blood. The exponent is 65537.
+priv const JWK_N: str = "8jOriCFAvnrw2IFjY7PH1EElImwNR-o9Jml7ApepHuWWdXsIpB7xhvyMGwZsi5ahDl3jtosc8x9kxCZNEczhcZDTloYBpXlZgcavsCO3FNGIPwV4FqoqRAdYp9B6xGcW21SejROqfQPbiuxXh1ps_f152msFu7CfsUcqCgeU8bFbwOEoQq2Oc3_ITK_nGhBQseHIc09cbOgSGcPADZ0iysYGiQkLyx2i3a3q7BhnvYIRQC86nm5TLdpEQViVRHYjBOs6gZfd_BsdEfyonaD13GTxaY10cGlrS3sbxPU85BGPZvpsnFuBlbSoPuXvAafED0wsw602MDeABYuWDCciRw"
+
+priv fn rsa_parameters(n: str, e: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"kty\":\"RSA\",\"n\":\"$n\",\"e\":\"$e\"}")?
+}
+
+test "JWK reproduces the OpenSSL public key accepted by Botan" {
+    let spki = jwk_spki(rsa_parameters(JWK_N, "AQAB")?)?
+    assert spki == KEY
+    let parts = TOKEN.split(".")
+    provide { Botan } {
+        assert signed_by(spki, "${parts[0]}.${parts[1]}", decode(parts[2])?)
+    }
+}
+
+test "JWK excludes missing fields, wrong types and noncanonical Base64urlUInt" {
+    for text in ["{}", "{\"n\":\"$JWK_N\"}", "{\"n\":17,\"e\":\"AQAB\"}",
+        "{\"n\":\"$JWK_N\",\"e\":65537}"] {
+        let key = std.json.Value.parse(text)?
+        assert (try jwk_spki(key)) == .Err(.InvalidToken)
+    }
+    let padded: Vec<u8> = [0]
+    padded.append_copy(decode(JWK_N)?)
+    for modulus in ["", "$JWK_N==", JWK_N.replace("_", "/"), std.enc.base64_str(padded, .UrlNoPad)] {
+        assert (try jwk_spki(rsa_parameters(modulus, "AQAB")?)) == .Err(.InvalidToken)
+    }
+    for exponent in ["", "AQAB=", "AAEAAQ", "Ax", "AQAB\u{20}"] {
+        assert (try jwk_spki(rsa_parameters(JWK_N, exponent)?)) == .Err(.InvalidToken)
+    }
+}
+
+test "JWK rejects short, even and oversized moduli" {
+    let short = [1u8; 255]
+    let below = [1u8; 256]
+    below[0] = 0x7f
+    let even = decode(JWK_N)?
+    even[255] = 2
+    let large = [1u8; 1025]
+    for modulus in [std.enc.base64_str(short, .UrlNoPad), std.enc.base64_str(below, .UrlNoPad),
+        std.enc.base64_str(even, .UrlNoPad), std.enc.base64_str(large, .UrlNoPad)] {
+        assert (try jwk_spki(rsa_parameters(modulus, "AQAB")?)) == .Err(.InvalidToken)
+    }
+}
+
+test "JWK bounds public exponents and rejects zero, one and even integers" {
+    for exponent in ["AA", "AQ", "Ag", "AQAA", "AQAAAAE"] {
+        assert (try jwk_spki(rsa_parameters(JWK_N, exponent)?)) == .Err(.InvalidToken)
+    }
+}
+
+test "JWK emits positive integers at the supported size boundaries" {
+    // The DER wrapper occupies 32 bytes up to the start of the modulus.
+    // Both integers in the first case need a zero sign byte.
+    let large = [0xffu8; 1024]
+    let spki = jwk_spki(rsa_parameters(std.enc.base64_str(large, .UrlNoPad), "_____w")?)?
+    let der = std.enc.base64_decode_vec(spki, .Standard)?
+    assert der.len() == 1064
+    assert der[32] == 0 && der[33] == 0xff
+    assert der[1057] == 0x02 && der[1058] == 5 && der[1059] == 0 && der[1060] == 0xff
+
+    let unsigned = [1u8; 257]
+    let other = jwk_spki(rsa_parameters(std.enc.base64_str(unsigned, .UrlNoPad), "Aw")?)?
+    let shorter = std.enc.base64_decode_vec(other, .Standard)?
+    assert shorter.len() == 292 && shorter[32] == 1
+    assert shorter[289] == 0x02 && shorter[290] == 1 && shorter[291] == 3
+}

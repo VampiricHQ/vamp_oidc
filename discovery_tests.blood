@@ -1,0 +1,229 @@
+namespace vamp_oidc
+
+priv const DOCUMENT: str = r#"{"issuer":"https://id.example","authorization_endpoint":"https://id.example/auth","token_endpoint":"https://id.example/token","jwks_uri":"https://id.example/keys","response_types_supported":["code","id_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["ES256","RS256"],"code_challenge_methods_supported":["S256"]}"#
+priv const DISCOVERY_PATH: str = "/.well-known/openid-configuration"
+priv const STATE: str = "4iCoOXsdza9ueJ5qobll9AbEXRiACUVP-Iu4qHJMgew"
+
+priv fn registration() -> Discovery {
+    Discovery { issuer: "https://id.example", client_id: "garden&one", redirect_uri: "https://garden.example/cb" }
+}
+
+priv fn get_json(path: str, body: str, cache: str, mime: str = "application/json")
+    needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Cache-Control", cache)?
+    headers.set("Content-Type", mime)?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: path.clone() }, 200, move headers, std.bytes.of_str(body)))
+}
+
+priv fn fixture_key(kid: str, n: str) -> str {
+    "{\"kid\":\"$kid\",\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"key_ops\":[\"verify\"],\"n\":\"$n\",\"e\":\"AQAB\"}"
+}
+
+priv fn jwks() -> str {
+    "{\"keys\":[${fixture_key("fixture", JWK_N)}]}"
+}
+
+priv fn post_token(token: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_post("/token", 200, "{\"id_token\":\"$token\"}")
+}
+
+priv fn round_trip(mut client: Client, now: u64) -> Identity
+    needs { http.Client, std.sys.Random, Botan } fails { LoginError } {
+    let login = begin_discovered(mut client, now)?
+    finish_discovered(mut client, move login, STATE, "one+code", now)?
+}
+
+test "discovery and JWKS cache across complete logins and exchange each code once" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT)
+        get_json("/keys", jwks(), "max-age=60", "application/jwk-set+json")?
+        post_token(TOKEN)
+        let client = discover(registration(), 1000)?
+        let login = begin_discovered(mut client, 1000)?
+        assert login.url == pending()?.url
+        let id = finish_discovered(mut client, move login, STATE, "one+code", 1001)?
+        assert id == Identity { issuer: "https://id.example", subject: "reader-7" }
+        assert round_trip(mut client, 1060)? == id
+        assert http.ClientStubCtrl.request_count() == 4
+        assert round_trip(mut client, 1061)? == id
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 6 && http.ClientStubCtrl.open_body_count() == 0
+        assert requests[0].url == "https://id.example$DISCOVERY_PATH" && requests[0].method == .Get
+        assert requests[0].max_response_bytes == 65536
+        assert requests[1].url == "https://id.example/token" && requests[1].method == .Post
+        assert requests[2].url == "https://id.example/keys" && requests[2].method == .Get
+        assert requests[2].max_response_bytes == 262144 && requests[2].timeout.total_ms == 20000
+        assert requests[3].method == .Post && requests[4].method == .Post && requests[5].method == .Get
+    }
+}
+
+priv fn bad_metadata(body: str) needs { http.Client, http.ClientStubCtrl } fails { std.NotFound } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, body)
+    let .Err(err) = try discover(registration(), 1000) else { fail std.NotFound {} }
+    assert err == .Configuration
+}
+
+test "discovery preserves exact issuer but removes the path terminal slash for well-known" {
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let config = registration()
+        config.issuer = "https://id.example/tenant/alpha/"
+        let doc = DOCUMENT.replace("\"https://id.example\"", "\"https://id.example/tenant/alpha/\"")
+        http.ClientStubCtrl.on_get("/tenant/alpha$DISCOVERY_PATH", 200, doc)
+        let client = discover(config, 1000)?
+        let login = begin_discovered(mut client, 1000)?
+        assert login.provider.issuer == config.issuer
+        assert http.ClientStubCtrl.requests()[0].url == "https://id.example/tenant/alpha$DISCOVERY_PATH"
+        config.issuer = "https://id.example/tenant/alpha"
+        let .Err(err) = try discover(config, 1000) else { fail std.NotFound {} }
+        assert err == .Configuration
+    }
+}
+
+test "issuer and allowlist must be trusted HTTPS configuration before any network access" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for bad in ["http://id.example", "https://", "https://a@id.example", "https://@id.example", "https://id.example:",
+            "https://id.example:0", "https://id.example:65536", "https://id.example?x", "https://id.example#",
+            "https://id.example\\host", "https://id.example\n", "https://id%2eexample", "https://id.example/%G0"] {
+            let config = registration()
+            config.issuer = bad.clone()
+            let .Err(err) = try discover(config, 1000) else { fail std.NotFound {} }
+            std.r#test.assert_eq(bad, err, LoginError.Configuration)
+        }
+        let config = registration()
+        config.trusted_origins = ["https://keys.example/path"]
+        let .Err(err) = try discover(config, 1000) else { fail std.NotFound {} }
+        assert err == .Configuration
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "metadata rejects wrong issuer invalid shapes and unsupported code PKCE and signing capabilities" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for doc in ["{}", "[]", "null", "broken", DOCUMENT.replace("https://id.example\"", "https://other.example\""),
+            DOCUMENT.replace("jwks_uri", "other"), DOCUMENT.replace("token_endpoint", "another"),
+            DOCUMENT.replace("authorization_endpoint", "missing"), DOCUMENT.replace("RS256", "HS256"),
+            DOCUMENT.replace("\"code\"", "\"token\""), DOCUMENT.replace("S256", "plain"),
+            DOCUMENT.replace("[\"S256\"]", "\"S256\""), DOCUMENT.replace("[\"S256\"]", "[\"S256\",null]"),
+            DOCUMENT.replace("}", ",\"grant_types_supported\":[\"implicit\"]}"),
+            DOCUMENT.replace("}", ",\"scopes_supported\":[\"email\"]}"),
+            DOCUMENT.replace("}", ",\"issuer\":\"https://id.example\"}")] {
+            bad_metadata(doc)?
+        }
+    }
+}
+
+test "endpoint origins are matched exactly and may be explicitly authorized" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for url in ["http://id.example/keys", "https://id.example.evil/keys", "https://id.example:9443/keys",
+            "https://id.example@other.example/keys", "https://127.0.0.1/keys", "https://id.example/#keys"] {
+            bad_metadata(DOCUMENT.replace("https://id.example/keys", url))?
+        }
+        bad_metadata(DOCUMENT.replace("https://id.example/auth", "https://other.example/auth"))?
+        bad_metadata(DOCUMENT.replace("https://id.example/token", "https://other.example/token"))?
+        let external = DOCUMENT.replace("https://id.example/keys", "https://cdn.example/keys")
+        bad_metadata(external)?
+        let config = registration()
+        config.trusted_origins = ["https://cdn.example"]
+        let client = discover(config, 1000)?
+        post_token(TOKEN)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://cdn.example/keys" }, 200, jwks())
+        assert round_trip(mut client, 1000)?.subject == "reader-7"
+    }
+}
+
+test "metadata refresh never sends the code to a changed token endpoint" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        get_json(DISCOVERY_PATH, DOCUMENT, "max-age=10")?
+        let client = discover(registration(), 1000)?
+        let login = begin_discovered(mut client, 1001)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT.replace("/token", "/replacement"))
+        assert (try finish_discovered(mut client, move login, STATE, "code", 1010)) == .Err(.Callback)
+        assert http.ClientStubCtrl.request_count() == 2
+        let next = begin_discovered(mut client, 1011)?
+        assert next.provider.token == "https://id.example/replacement"
+    }
+}
+
+test "bad state mismatched registration and mixed login modes fail before network access" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        get_json(DISCOVERY_PATH, DOCUMENT, "max-age=1")?
+        let client = discover(registration(), 1000)?
+        let alternate = registration()
+        alternate.client_id = "other"
+        let other = discover(alternate, 1000)?
+        let first = begin_discovered(mut client, 1000)?
+        let second = begin_discovered(mut client, 1000)?
+        let third = begin_discovered(mut client, 1000)?
+        assert (try finish_discovered(mut client, move first, "bad", "code", 1002)) == .Err(.Callback)
+        assert (try finish_discovered(mut other, move second, STATE, "code", 1002)) == .Err(.Callback)
+        assert (try finish_login(move third, STATE, "code", 1002)) == .Err(.Callback)
+        assert (try finish_discovered(mut client, pending()?, STATE, "code", 1002)) == .Err(.Callback)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "discovery rejects redirects bad media types oversized responses and transport failure" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let .Err(transport) = try discover(registration(), 1000) else { fail std.NotFound {} }
+        assert transport == .Transport
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 302, DOCUMENT)
+        let .Err(redirect) = try discover(registration(), 1000) else { fail std.NotFound {} }
+        assert redirect == .Rejected
+        http.ClientStubCtrl.clear_routes()
+        get_json(DISCOVERY_PATH, DOCUMENT, "public", "text/html")?
+        let .Err(mime) = try discover(registration(), 1000) else { fail std.NotFound {} }
+        assert mime == .Rejected
+        http.ClientStubCtrl.clear_routes()
+        let large = ""
+        for _ in 0..250 { large.push(DOCUMENT) }
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, large)
+        let .Err(size) = try discover(registration(), 1000) else { fail std.NotFound {} }
+        assert size == .Transport
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "cache lifetimes honor no-cache age and boundaries with a five minute cap" {
+    let headers = http.ClientHeaders.new()
+    assert lifetime(headers) == 300
+    headers.set("Cache-Control", "public, max-age=3600")?
+    assert lifetime(headers) == 300
+    headers.set("Cache-Control", "MAX-AGE=100, must-revalidate")?
+    headers.set("Age", "90")?
+    assert lifetime(headers) == 10
+    let slot = freshness(headers, 500)
+    assert fresh(slot, 509) && !fresh(slot, 510) && !fresh(slot, 499)
+    for line in ["no-cache", "no-store", "max-age=1", "max-age=90", "max-age=99,max-age=110", "max-age=abc"] {
+        headers.set("Cache-Control", line)?
+        assert lifetime(headers) == 0
+    }
+}
+
+test "discovery cache never reuses no-store or expired provider documents" {
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        get_json(DISCOVERY_PATH, DOCUMENT, "no-store")?
+        let client = discover(registration(), 1000)?
+        assert client.metadata is .None
+        http.ClientStubCtrl.clear_routes()
+        get_json(DISCOVERY_PATH, DOCUMENT, "max-age=5")?
+        let _ = begin_discovered(mut client, 1001)?
+        let _ = begin_discovered(mut client, 1005)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 500, DOCUMENT)
+        let .Err(err) = try begin_discovered(mut client, 1006) else { fail std.NotFound {} }
+        assert err == .Rejected
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "a shared cache may serve an older document with ample remaining lifetime" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Cache-Control", "public, max-age=3600")?
+    headers.set("Age", "600")?
+    assert lifetime(headers) == 300
+    headers.set("Age", "3500")?
+    assert lifetime(headers) == 100
+}

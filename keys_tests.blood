@@ -1,0 +1,102 @@
+namespace vamp_oidc
+
+priv fn rejects_set(text: str) fails { std.json.Bad, std.NotFound } {
+    let parsed = std.json.Value.parse(text)?
+    let .Err(err) = try signing_keys(parsed) else { fail std.NotFound {} }
+    assert err == .InvalidToken
+}
+
+test "key selection ignores unrelated algorithms encryption keys and unlabelled keys" {
+    let unrelated = r#"{"kty":"EC","kid":"other"},{"kty":"RSA","kid":"wrapped","use":"enc"},{"kty":"RSA"}"#
+    let bare = "{\"kty\":\"RSA\",\"kid\":\"fixture\",\"n\":\"$JWK_N\",\"e\":\"AQAB\"}"
+    let keys = signing_keys(std.json.Value.parse("{\"keys\":[$unrelated,$bare]}")?)?
+    assert keys.len() == 1 && keys[0].spki == KEY && keys[0].kid == "fixture"
+}
+
+test "reject ambiguous duplicate malformed empty and oversized sets" {
+    let key = fixture_key("fixture", JWK_N)
+    for bad in ["{}", "[]", "{\"keys\":{}}", "{\"keys\":[]}", "{\"keys\":[null]}",
+        "{\"keys\":[$key,$key]}", "{\"keys\":[$key],\"keys\":[]}",
+        jwks().replace("\"kid\"", "\"kid\":\"other\",\"kid\""), jwks().replace("\"fixture\"", "null"),
+        jwks().replace("fixture", ""), jwks().replace("\"e\"", "\"missing\"")] {
+        rejects_set(bad)?
+    }
+    let large = "{\"keys\":["
+    for i in 0..64 { large.push("{\"kid\":\"ec$i\",\"kty\":\"EC\"},") }
+    rejects_set("$large$key]}")?
+}
+
+test "signing keys must be public and compatible with RS256 verification" {
+    for bad in [jwks().replace("RSA", "EC"), jwks().replace("sig", "enc"), jwks().replace("RS256", "PS256"),
+        jwks().replace("verify", "sign"), jwks().replace("[\"verify\"]", "[\"verify\",\"sign\"]"),
+        jwks().replace("[\"verify\"]", "\"verify\""), jwks().replace("\"n\":", "\"d\":\"invalid\",\"n\":")] {
+        rejects_set(bad)?
+    }
+}
+
+test "ineligible headers cannot trigger JWKS traffic or supply a key source" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT)
+        let client = discover(registration(), 1000)?
+        let parts = TOKEN.split_once(".") ?? fail std.NotFound {}
+        for header in [r#"{"alg":"RS256"}"#, r#"{"alg":"RS256","kid":null}"#,
+            r#"{"alg":"RS256","kid":""}"#, r#"{"alg":"RS256","kid":"first","kid":"duplicate"}"#,
+            r#"{"alg":"RS256","kid":"fixture","jku":"https://other.example/keys"}"#,
+            r#"{"alg":"RS256","kid":"fixture","x5u":"https://other.example/cert"}"#,
+            r#"{"alg":"RS256","kid":"fixture","jwk":{}}"#, r#"{"alg":"none","kid":"fixture"}"#,
+            r#"{"alg":"HS256","kid":"fixture"}"#, r#"{"alg":"RS256","kid":"fixture","crit":["alg"]}"#] {
+            http.ClientStubCtrl.clear_routes()
+            post_token("${std.enc.base64_str(header, .UrlNoPad)}.${parts.after}")
+            let count = http.ClientStubCtrl.request_count()
+            assert (try round_trip(mut client, 1000)) == .Err(.InvalidToken)
+            assert http.ClientStubCtrl.request_count() == count + 1
+        }
+    }
+}
+
+test "keys cannot bypass issuer audience nonce and expiry checks" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT)
+        http.ClientStubCtrl.on_get("/keys", 200, jwks())
+        post_token(TOKEN)
+        let config = registration()
+        config.client_id = "other"
+        let other = discover(config, 1000)?
+        assert (try round_trip(mut other, 1000)) == .Err(.InvalidToken)
+        let client = discover(registration(), 1000)?
+        let login = begin_discovered(mut client, 1000)?
+        login.nonce = "different"
+        assert (try finish_discovered(mut client, move login, STATE, "code", 1000)) == .Err(.InvalidToken)
+        assert (try round_trip(mut client, 1200)) == .Err(.InvalidToken)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT.replace("id.example", "second.example"))
+        http.ClientStubCtrl.on_get("/keys", 200, jwks())
+        post_token(TOKEN)
+        config = registration()
+        config.issuer = "https://second.example"
+        let wrong = discover(config, 1000)?
+        assert (try round_trip(mut wrong, 1000)) == .Err(.InvalidToken)
+    }
+}
+
+test "bounded key fetch rejects responses outside the JWKS contract" {
+    provide { std.sys.Random.Fixed, Botan, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(DISCOVERY_PATH, 200, DOCUMENT)
+        let client = discover(registration(), 1000)?
+        post_token(TOKEN)
+        http.ClientStubCtrl.on_get("/keys", 302, jwks())
+        assert (try round_trip(mut client, 1000)) == .Err(.Rejected)
+        http.ClientStubCtrl.clear_routes()
+        post_token(TOKEN)
+        get_json("/keys", jwks(), "public", "text/html")?
+        assert (try round_trip(mut client, 1000)) == .Err(.Rejected)
+        rotate_to(TOKEN, "bad")
+        assert (try round_trip(mut client, 1000)) == .Err(.InvalidToken)
+        let huge = ""
+        let data = jwks()
+        for _ in 0..650 { huge.push(data) }
+        rotate_to(TOKEN, huge)
+        assert (try round_trip(mut client, 1000)) == .Err(.Transport)
+        assert http.ClientStubCtrl.open_body_count() == 0 && client.keys is .None
+    }
+}
